@@ -1,8 +1,9 @@
 ## The model transport waits for tokens, not for a fixed total response time.
 
 import
-  std/[monotimes, options, os, strutils],
-  jsony, libcurl
+  std/[json, monotimes, options, os, strutils],
+  jsony, libcurl,
+  ./common
 
 type
   ModelConnection* = object
@@ -13,6 +14,15 @@ type
     body*, reasoning*: string
     headers*: seq[(string, string)]
     streamed*: bool
+
+  ResponsesReply* = object
+    output*: seq[ResponseOutput]
+    wire*: ModelResponse
+
+  ResponsesEnvelope = object
+    output: options.Option[seq[ResponseOutput]]
+    status: string
+    error: options.Option[JsonNode]
 
   ModelIdleError* = object of IOError
 
@@ -223,3 +233,52 @@ proc postModel*(connection: ModelConnection, path, body: string, idleSeconds: in
     elif not exchange.done or exchange.answer.body in ["", "null"]:
       raise newException(IOError, "the model stream ended without a complete response")
   move(exchange.answer)
+
+proc writePresent(text: var string, value: auto) =
+  ## Serialize typed Responses values with absent optional fields omitted.
+  mixin dumpHook
+  var comma = false
+  text.add '{'
+  template field(key, fieldValue: untyped) =
+    if comma: text.add ','
+    comma = true
+    text.dumpHook(key)
+    text.add ':'
+    text.dumpHook(fieldValue)
+  for key, fieldValue in value.fieldPairs:
+    when fieldValue is options.Option:
+      if fieldValue.isSome: field(key, fieldValue.get())
+    else:
+      field(key, fieldValue)
+  text.add '}'
+
+proc dumpHook(text: var string, value: ResponseInputContent) =
+  ## Serialize one typed input part.
+  if value == nil: text.add "null"
+  else: text.writePresent(value[])
+
+proc dumpHook*(text: var string, value: ResponseInput) =
+  ## Preserve the fields supplied for each input message or tool call.
+  if value == nil: text.add "null"
+  else: text.writePresent(value[])
+
+proc dumpHook(text: var string, value: ResponseTool) =
+  ## Keep optional tool descriptions and schemas absent unless supplied.
+  if value == nil: text.add "null"
+  else: text.writePresent(value[])
+
+proc responseRequestBody*(request: CreateResponseReq): string =
+  ## Encode the typed request as it will be sent over the streaming endpoint.
+  if request == nil: raise newException(ValueError, "a Responses request is required")
+  var fields = request[]
+  fields.stream = some(true)
+  result.writePresent(fields)
+
+proc streamResponse*(connection: ModelConnection, request: CreateResponseReq, idleSeconds: int): ResponsesReply =
+  ## Read typed Responses output with an inactivity deadline refreshed by token events.
+  let wire = connection.postModel("/responses", responseRequestBody(request), idleSeconds)
+  let envelope = fromJson(wire.body, ResponsesEnvelope)
+  if envelope.error.isSome or envelope.status notin ["", "completed"]:
+    raise newException(IOError, "provider did not complete the response: " & envelope.status)
+  if envelope.output.isNone: raise newException(ValueError, "invalid model response")
+  ResponsesReply(output: envelope.output.get(), wire: wire)
